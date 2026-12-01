@@ -5,13 +5,44 @@ The Gemini side is objects: these tests read attributes
 except at the to_dict()/from_dict() wire boundary.
 """
 
+import json
+
 from groq_to_gemini import (
     ChunkAccumulator,
     GenerateContentRequest,
     GenerateContentResponse,
+    ThinkingConfig,
     chat_response_to_generate_content,
+    grounded_reasoning,
     messages_to_request,
+    request_to_chat_payload,
 )
+
+GROUNDED_RESPONSE = {
+    "candidates": [{
+        "index": 0, "finishReason": "STOP",
+        "content": {"role": "model", "parts": [
+            {"text": "The toll changed recently, so I check the "
+                     "current schedule.", "thought": True},
+            {"text": "The current toll is $8."},
+        ]},
+        "groundingMetadata": {
+            "webSearchQueries": ["current bridge toll 2026"],
+            "groundingChunks": [
+                {"web": {"uri": "https://example.com/tolls",
+                         "title": "Toll schedule"}},
+            ],
+            "groundingSupports": [{
+                "segment": {"startIndex": 16, "endIndex": 24,
+                            "text": "is $8."},
+                "groundingChunkIndices": [0],
+                "confidenceScores": [0.91],
+            }],
+            "searchEntryPoint": {"renderedContent": "<div>search</div>"},
+        },
+    }],
+    "modelVersion": "gemini-2.5-flash",
+}
 
 TEXT_RESPONSE = {
     "id": "chatcmpl-1", "model": "openai/gpt-oss-120b", "created": 1,
@@ -165,6 +196,79 @@ streamed_call = resp.candidates[0].content.parts[-1].function_call
 check("streamed argument fragments assembled and parsed",
       streamed_call.name == "list_files"
       and streamed_call.args == {"path": "/tmp"})
+
+# --- grounding + reasoning ---------------------------------------------
+resp = GenerateContentResponse.from_dict(GROUNDED_RESPONSE)
+cand = resp.candidates[0]
+check("thought part parsed as reasoning, kept out of the answer text",
+      cand.content.thought_text.startswith("The toll changed")
+      and resp.text == "The current toll is $8.")
+meta = cand.grounding_metadata
+check("grounding metadata parsed into objects",
+      meta.web_search_queries == ["current bridge toll 2026"]
+      and meta.grounding_chunks[0].web.title == "Toll schedule"
+      and meta.grounding_supports[0].grounding_chunk_indices == [0]
+      and meta.search_entry_point.rendered_content == "<div>search</div>")
+check("grounded response round-trips to the same wire dict",
+      resp.to_dict() == GROUNDED_RESPONSE)
+
+grounded = grounded_reasoning(resp)
+check("grounded_reasoning joins reasoning with its evidence",
+      grounded.reasoning.startswith("The toll changed")
+      and grounded.answer == "The current toll is $8."
+      and grounded.sources[0].uri == "https://example.com/tolls"
+      and grounded.search_queries == ["current bridge toll 2026"]
+      and grounded.supports[0].segment.text == "is $8.")
+
+plain = grounded_reasoning(chat_response_to_generate_content(TEXT_RESPONSE))
+check("ungrounded (Groq-side) response yields empty grounding, not a crash",
+      plain.sources == [] and plain.search_queries == []
+      and plain.answer == "Hello there.")
+
+req = messages_to_request(
+    [{"role": "user", "content": "What is the toll?"}],
+    google_search=True,
+    thinking=ThinkingConfig(include_thoughts=True, thinking_budget=1024))
+req_dict = req.to_dict()
+check("request can ask for grounding + thoughts",
+      req_dict["tools"] == [{"googleSearch": {}}]
+      and req_dict["generationConfig"]["thinkingConfig"]
+      == {"includeThoughts": True, "thinkingBudget": 1024})
+check("request round-trips through from_dict",
+      GenerateContentRequest.from_dict(req_dict) == req)
+
+# --- Gemini request -> Groq payload (the reverse direction) -------------
+req = messages_to_request(MESSAGES, TOOLS)
+payload = request_to_chat_payload(req)
+msgs = payload["messages"]
+check("gemini request forms a groq payload: system first",
+      msgs[0] == {"role": "system",
+                  "content": "You are a file assistant."})
+check("user content flattens to a string",
+      msgs[1] == {"role": "user", "content": "List /tmp"})
+assistant = msgs[2]
+check("functionCall parts become tool_calls, args back to JSON strings",
+      assistant["role"] == "assistant"
+      and assistant["tool_calls"][0]["function"]["name"] == "list_files"
+      and json.loads(assistant["tool_calls"][0]["function"]
+                     ["arguments"]) == {"path": "/tmp"})
+check("functionResponses become tool messages matched to synthesized ids",
+      msgs[3]["role"] == "tool"
+      and msgs[3]["tool_call_id"]
+      == assistant["tool_calls"][0]["id"]
+      and msgs[4]["tool_call_id"]
+      == assistant["tool_calls"][1]["id"])
+check("declarations become groq tools",
+      payload["tools"][0]["function"]["name"] == "list_files")
+
+grounded_req = messages_to_request(
+    [{"role": "user", "content": "What is the toll?"}],
+    google_search=True, thinking=ThinkingConfig(include_thoughts=True))
+grounded_payload = request_to_chat_payload(grounded_req)
+check("google_search/thinking drop out of the groq payload (documented)",
+      "tools" not in grounded_payload
+      and grounded_payload["messages"]
+      == [{"role": "user", "content": "What is the toll?"}])
 
 if failures:
     print("\nFAILURES:")

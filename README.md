@@ -41,6 +41,45 @@ structures per endpoint — read by attribute
 (`resp.candidates[0].content.parts[0].text`), with `to_dict()` /
 `from_dict()` only at the JSON wire boundary.
 
+## The reverse direction: Gemini structures → Groq
+
+`request_to_chat_payload(request, model=...)` forms a Groq
+chat-completions payload from a `GenerateContentRequest` object, so
+a conversation held in Gemini's structures can be sent to Groq:
+system instruction becomes a system message, `functionCall` parts
+become `tool_calls` (arguments re-serialized to JSON strings),
+`functionResponse` parts become tool messages, and
+`functionDeclarations` become Groq tools.
+
+Two seams show. Gemini matches function responses by name only, so
+`tool_call_id`s are synthesized (`call_0`, `call_1`, ...) and
+consumed in order per name — same-name calls answered out of order
+can't be told apart. And the `google_search` tool and thinking
+config have no Groq equivalent: they drop out of the payload, so a
+request sent to Groq is ungrounded and returns no thought parts.
+
+## Grounding the reasoning
+
+Gemini can ground a response in Google Search — and with thinking
+enabled, the *reasoning* comes back too, anchored to the same
+evidence:
+
+- Ask for it on the request: `messages_to_request(msgs,
+  google_search=True, thinking=ThinkingConfig(include_thoughts=True))`
+  adds the `{"googleSearch": {}}` tool and a `thinkingConfig`.
+  Thought parts on the response are marked `Part.thought` and read
+  via `Content.thought_text`; `Content.text` stays the answer only.
+- The candidate's `grounding_metadata` is a full object tree:
+  `web_search_queries`, `grounding_chunks` (sources), and
+  `grounding_supports` linking answer segments to the chunks that
+  back them, with confidence scores.
+- `grounded_reasoning(resp)` extracts it as one `GroundedReasoning`
+  object: reasoning, answer, search queries, sources, supports.
+
+Groq has no grounding metadata, so a converted Groq response
+yields empty grounding rather than an error — grounding is a
+Gemini-side capability.
+
 ## Structural differences that bite
 
 - Groq tool-call `arguments` is a JSON *string*; Gemini
